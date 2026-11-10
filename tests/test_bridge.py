@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import plistlib
 import stat
 import threading
 import time
@@ -16,7 +17,9 @@ import pytest
 from grafana_kusto_free_bridge import (
     CONSUMER_TENANT_ID,
     CachedTokenCredential,
+    _client_endpoint_url,
     check_and_fix_az_profile,
+    check_and_fix_macos_grafana_plist,
     create_bridge_handler,
     is_allowed_kusto_resource,
     is_loopback_host,
@@ -317,3 +320,65 @@ def test_check_and_fix_az_profile_comprehensive(tmp_path: Path):
     # 5. Already healthy profile -> True without modifying
     ok_healthy, _ = check_and_fix_az_profile(profile_path=profile, fix=False)
     assert ok_healthy
+
+
+def test_check_and_fix_macos_grafana_plist(tmp_path: Path):
+    launch_agents_dir = tmp_path / "Library" / "LaunchAgents"
+    launch_agents_dir.mkdir(parents=True)
+    plist_file = launch_agents_dir / "sh.brew.grafana.plist"
+
+    # Simulate Homebrew's default sh.brew.grafana.plist without EnvironmentVariables
+    brew_default_plist = {
+        "KeepAlive": True,
+        "Label": "sh.brew.grafana",
+        "ProgramArguments": ["/opt/homebrew/opt/grafana/bin/grafana", "server"],
+        "RunAtLoad": True,
+    }
+    plist_file.write_bytes(plistlib.dumps(brew_default_plist, fmt=plistlib.FMT_XML))
+    plist_file.chmod(0o644)
+
+    # 1. Check without fixing -> False
+    ok, msgs = check_and_fix_macos_grafana_plist(
+        endpoint_url="http://127.0.0.1:18492/token",
+        secret="kusto-local-bridge",
+        plist_paths=[plist_file],
+        fix=False,
+        run_launchctl=False,
+    )
+    assert not ok
+    assert any(m.startswith("[WARN]") for m in msgs)
+
+    # 2. Fix -> True, restores IDENTITY_ENDPOINT and IDENTITY_HEADER
+    ok_fixed, msgs_fixed = check_and_fix_macos_grafana_plist(
+        endpoint_url="http://127.0.0.1:18492/token",
+        secret="kusto-local-bridge",
+        plist_paths=[plist_file],
+        fix=True,
+        run_launchctl=False,
+    )
+    assert ok_fixed
+    assert any(m.startswith("[FIXED]") for m in msgs_fixed)
+
+    updated = plistlib.loads(plist_file.read_bytes())
+    assert updated["Label"] == "sh.brew.grafana"
+    assert updated["EnvironmentVariables"] == {
+        "IDENTITY_ENDPOINT": "http://127.0.0.1:18492/token",
+        "IDENTITY_HEADER": "kusto-local-bridge",
+    }
+
+    # 3. Subsequent check without fixing -> True
+    ok_healthy, msgs_healthy = check_and_fix_macos_grafana_plist(
+        endpoint_url="http://127.0.0.1:18492/token",
+        secret="kusto-local-bridge",
+        plist_paths=[plist_file],
+        fix=False,
+        run_launchctl=False,
+    )
+    assert ok_healthy
+    assert any(m.startswith("[OK]") for m in msgs_healthy)
+
+
+def test_client_endpoint_url():
+    assert _client_endpoint_url("127.0.0.1", 18492) == "http://127.0.0.1:18492/token"
+    assert _client_endpoint_url("0.0.0.0", 18492) == "http://127.0.0.1:18492/token"
+    assert _client_endpoint_url("::1", 18492) == "http://[::1]:18492/token"

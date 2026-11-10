@@ -39,8 +39,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -51,7 +53,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 from azure.core.credentials import AccessToken, TokenCredential
 from azure.identity import AzureCliCredential
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18492
@@ -60,6 +62,7 @@ DEFAULT_RESOURCE = "https://help.kusto.windows.net"
 CONSUMER_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad"
 TOKEN_REFRESH_BUFFER_SECONDS = 120
 MAX_CACHED_SCOPES = 64
+MACOS_PLIST_WATCH_INTERVAL_SECONDS = 30.0
 
 ALLOWED_KUSTO_HOST_SUFFIXES: tuple[str, ...] = (
     ".kusto.windows.net",
@@ -337,6 +340,205 @@ def check_and_fix_az_profile(
     return unresolved_issues == 0, messages
 
 
+def _default_macos_grafana_plists() -> list[Path]:
+    return [
+        Path.home() / "Library" / "LaunchAgents" / "sh.brew.grafana.plist",
+        Path("/opt/homebrew/opt/grafana/sh.brew.grafana.plist"),
+        Path("/usr/local/opt/grafana/sh.brew.grafana.plist"),
+    ]
+
+
+def _atomic_write_plist(plist_path: Path, data: dict[str, Any]) -> None:
+    """Atomically write XML plist data to `plist_path` (resolving symlinks and preserving permissions)."""
+    target_path = plist_path.resolve()
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+        dir=str(target_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        raw_bytes = plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=True)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(target_path, tmp_path)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _running_grafana_missing_identity_env() -> bool:
+    """Return True if a local `grafana server` process is running on macOS without IDENTITY_ENDPOINT."""
+    try:
+        res = subprocess.run(
+            ["pgrep", "-f", "grafana server"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        pids = [line.strip() for line in res.stdout.splitlines() if line.strip().isdigit()]
+        for pid in pids:
+            ps_res = subprocess.run(
+                ["ps", "eww", "-p", pid],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if ps_res.returncode == 0 and "grafana" in ps_res.stdout and "IDENTITY_ENDPOINT=" not in ps_res.stdout:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def check_and_fix_macos_grafana_plist(
+    endpoint_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/token",
+    secret: str = DEFAULT_SECRET,
+    plist_paths: list[Path] | None = None,
+    fix: bool = False,
+    run_launchctl: bool = False,
+) -> tuple[bool, list[str]]:
+    """
+    Ensure macOS `launchd` and Homebrew Grafana LaunchAgent plist(s) have `IDENTITY_ENDPOINT`
+    and `IDENTITY_HEADER` configured, recovering automatically when `brew upgrade grafana`
+    or `brew services restart grafana` overwrites `sh.brew.grafana.plist`.
+    """
+    if plist_paths is None:
+        if sys.platform != "darwin":
+            return True, []
+        plist_paths = _default_macos_grafana_plists()
+
+    messages: list[str] = []
+    unresolved_issues = 0
+    repaired_launch_agent = False
+    seen_targets: set[Path] = set()
+
+    for plist_path in plist_paths:
+        if not plist_path.exists():
+            continue
+        try:
+            target = plist_path.resolve()
+        except OSError:
+            target = plist_path
+        if target in seen_targets:
+            continue
+        seen_targets.add(target)
+
+        is_user_launch_agent = "LaunchAgents" in plist_path.parts or plist_path == plist_paths[0]
+        try:
+            data = plistlib.loads(plist_path.read_bytes())
+        except Exception as exc:
+            messages.append(f"[WARN] Failed to parse {plist_path}: {exc}")
+            if is_user_launch_agent:
+                unresolved_issues += 1
+            continue
+
+        if not isinstance(data, dict):
+            messages.append(f"[WARN] Expected dictionary root in {plist_path}.")
+            if is_user_launch_agent:
+                unresolved_issues += 1
+            continue
+
+        env_vars = data.get("EnvironmentVariables")
+        has_expected_env = (
+            isinstance(env_vars, dict)
+            and env_vars.get("IDENTITY_ENDPOINT") == endpoint_url
+            and env_vars.get("IDENTITY_HEADER") == secret
+        )
+        if has_expected_env:
+            messages.append(
+                f"[OK] {plist_path} has IDENTITY_ENDPOINT='{endpoint_url}' and IDENTITY_HEADER configured."
+            )
+            continue
+
+        messages.append(
+            f"[WARN] {plist_path} is missing expected IDENTITY_ENDPOINT / IDENTITY_HEADER in EnvironmentVariables."
+        )
+        if fix:
+            if not isinstance(env_vars, dict):
+                env_vars = {}
+                data["EnvironmentVariables"] = env_vars
+            env_vars["IDENTITY_ENDPOINT"] = endpoint_url
+            env_vars["IDENTITY_HEADER"] = secret
+            try:
+                _atomic_write_plist(plist_path, data)
+                messages.append(
+                    f"[FIXED] Restored IDENTITY_ENDPOINT and IDENTITY_HEADER in {plist_path}."
+                )
+                if is_user_launch_agent:
+                    repaired_launch_agent = True
+            except OSError as exc:
+                messages.append(f"[WARN] Could not update {plist_path}: {exc}")
+                if is_user_launch_agent:
+                    unresolved_issues += 1
+        else:
+            unresolved_issues += 1
+
+    if run_launchctl and sys.platform == "darwin" and fix:
+        try:
+            subprocess.run(
+                ["launchctl", "setenv", "IDENTITY_ENDPOINT", endpoint_url],
+                check=False,
+                capture_output=True,
+                timeout=5,
+            )
+            subprocess.run(
+                ["launchctl", "setenv", "IDENTITY_HEADER", secret],
+                check=False,
+                capture_output=True,
+                timeout=5,
+            )
+            needs_kickstart = repaired_launch_agent or _running_grafana_missing_identity_env()
+            if needs_kickstart:
+                uid = os.getuid()
+                subprocess.run(
+                    ["launchctl", "kickstart", "-k", f"gui/{uid}/sh.brew.grafana"],
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+                messages.append(
+                    f"[FIXED] Restarted gui/{uid}/sh.brew.grafana via launchctl kickstart to apply IDENTITY_ENDPOINT."
+                )
+        except Exception as exc:
+            messages.append(f"[WARN] launchctl environment sync encountered an error: {exc}")
+
+    return unresolved_issues == 0, messages
+
+
+def _start_macos_grafana_watchdog(
+    endpoint_url: str,
+    secret: str,
+    stop_event: threading.Event,
+    interval: float = MACOS_PLIST_WATCH_INTERVAL_SECONDS,
+) -> threading.Thread:
+    """Background daemon thread that repairs Homebrew Grafana plists if overwritten by `brew upgrade`."""
+
+    def _watch() -> None:
+        while not stop_event.wait(interval):
+            try:
+                _, msgs = check_and_fix_macos_grafana_plist(
+                    endpoint_url=endpoint_url,
+                    secret=secret,
+                    fix=True,
+                    run_launchctl=True,
+                )
+                for m in msgs:
+                    if m.startswith("[FIXED]") or m.startswith("[WARN]"):
+                        logger.info(m)
+            except Exception as exc:
+                logger.warning("macOS Grafana plist watchdog check failed: %s", exc)
+
+    t = threading.Thread(target=_watch, name="macos-grafana-plist-watchdog", daemon=True)
+    t.start()
+    return t
+
+
 def create_bridge_handler(
     credential: TokenCredential,
     expected_secret: str,
@@ -456,15 +658,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--doctor",
         action="store_true",
-        help="Check ~/.azure/azureProfile.json and verify Kusto token acquisition, then exit",
+        help="Check ~/.azure/azureProfile.json, macOS Grafana LaunchAgent plist, and Kusto token acquisition, then exit",
     )
     parser.add_argument(
         "--fix-az-profile",
         action="store_true",
         help=(
             "Repair personal MSA tenantId ('organizations') and default account in "
-            "~/.azure/azureProfile.json (with .bak backup), run the --doctor check, and exit"
+            "~/.azure/azureProfile.json (with .bak backup) and macOS Grafana plist, run --doctor, and exit"
         ),
+    )
+    parser.add_argument(
+        "--no-fix-profile",
+        action="store_true",
+        help="Disable automatic self-healing of ~/.azure/azureProfile.json on bridge startup",
+    )
+    parser.add_argument(
+        "--no-fix-grafana-plist",
+        action="store_true",
+        help="Disable automatic macOS launchctl setenv and Homebrew sh.brew.grafana.plist self-healing",
     )
     parser.add_argument(
         "--version",
@@ -492,6 +704,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _client_endpoint_url(host: str, port: int) -> str:
+    client_host = DEFAULT_HOST if host.strip() in ("0.0.0.0", "::") else host.strip()
+    if ":" in client_host and not client_host.startswith("["):
+        client_host = f"[{client_host}]"
+    return f"http://{client_host}:{port}/token"
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_logging()
     ensure_homebrew_path()
@@ -505,11 +724,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    endpoint_url = _client_endpoint_url(args.host, args.port)
+
     if args.doctor or args.fix_az_profile:
         ok, msgs = check_and_fix_az_profile(fix=args.fix_az_profile)
         for m in msgs:
             print(m)
-        if not ok:
+        plist_ok, plist_msgs = check_and_fix_macos_grafana_plist(
+            endpoint_url=endpoint_url,
+            secret=args.secret,
+            fix=args.fix_az_profile,
+            run_launchctl=args.fix_az_profile,
+        )
+        for m in plist_msgs:
+            print(m)
+        if not ok or not plist_ok:
             return 1
         try:
             cred = AzureCliCredential()
@@ -529,6 +758,29 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    if not args.no_fix_profile:
+        _, profile_msgs = check_and_fix_az_profile(fix=True)
+        for m in profile_msgs:
+            if m.startswith("[FIXED]") or m.startswith("[SAVED]") or m.startswith("[WARN]"):
+                logger.info(m)
+
+    stop_event = threading.Event()
+    if sys.platform == "darwin" and not args.no_fix_grafana_plist:
+        _, plist_msgs = check_and_fix_macos_grafana_plist(
+            endpoint_url=endpoint_url,
+            secret=args.secret,
+            fix=True,
+            run_launchctl=True,
+        )
+        for m in plist_msgs:
+            if m.startswith("[FIXED]") or m.startswith("[WARN]"):
+                logger.info(m)
+        _start_macos_grafana_watchdog(
+            endpoint_url=endpoint_url,
+            secret=args.secret,
+            stop_event=stop_event,
+        )
+
     cached_credential = CachedTokenCredential(AzureCliCredential())
     handler_cls = create_bridge_handler(
         credential=cached_credential,
@@ -540,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _handle_sigterm(signum: int, _frame: Any) -> None:
         logger.info("Received signal %d, initiating shutdown.", signum)
+        stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     if threading.current_thread() is threading.main_thread():
@@ -556,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         logger.info("Shutting down.")
     finally:
+        stop_event.set()
         server.server_close()
     return 0
 

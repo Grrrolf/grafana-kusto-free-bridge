@@ -34,7 +34,8 @@ When Grafana requests a token for your Kusto cluster, the bridge acquires and ca
 * **Kusto-Only Scope Restriction:** Only issues tokens for valid HTTPS Azure Data Explorer / Kusto cluster endpoints (`*.kusto.windows.net`, `*.kusto.azuresynapse.net`, `*.kusto.fabric.microsoft.com`, etc., or explicit `--allowed-resource` URIs). Requests for `management.azure.com` or `graph.microsoft.com` are rejected with `400 Bad Request`.
 * **Constant-Time Secret Validation:** Validates `X-IDENTITY-HEADER` using `hmac.compare_digest` and refuses to bind to non-loopback interfaces (`0.0.0.0`) unless a custom secret is configured.
 * **Thread-Safe Per-Scope Token Caching:** Uses `ThreadingHTTPServer` and per-scope locks to cache acquired tokens until 2 minutes before expiry, avoiding spawning an `az` subprocess on concurrent Grafana dashboard panel queries.
-* **Safe Atomic Profile Repair:** `--fix-az-profile` creates a `.bak` backup, preserves file permissions, and atomically updates `~/.azure/azureProfile.json` (`utf-8-sig`) to fix personal MSA consumer tenant issues (`AADSTS9002332`).
+* **Safe Atomic Profile Repair:** Automatically repairs `~/.azure/azureProfile.json` (`utf-8-sig`, with `.bak` backup) on startup and via `--fix-az-profile` to prevent personal MSA consumer tenant issues (`AADSTS9002332`).
+* **macOS Homebrew Grafana Self-Healing:** Automatically configures `launchctl setenv` (`IDENTITY_ENDPOINT` and `IDENTITY_HEADER`) and monitors/repairs `~/Library/LaunchAgents/sh.brew.grafana.plist` (and `/opt/homebrew/opt/grafana/sh.brew.grafana.plist`) whenever `brew upgrade grafana` or `brew services restart grafana` overwrites the plist.
 
 ---
 
@@ -125,8 +126,10 @@ By default, the bridge listens on `http://127.0.0.1:18492/token` and requires th
 | `--secret` | `IDENTITY_HEADER` | `kusto-local-bridge` | Shared secret required in `X-IDENTITY-HEADER` (custom secret required on non-loopback hosts) |
 | `--default-resource` | `DEFAULT_KUSTO_RESOURCE` | `https://help.kusto.windows.net` | Fallback Kusto resource URI if omitted in query string |
 | `--allowed-resource` | – | *(built-in Kusto suffixes)* | Additional exact HTTPS resource URI(s) to allow (repeatable) |
-| `--doctor` | – | `false` | Validate `~/.azure/azureProfile.json` and test token acquisition |
-| `--fix-az-profile` | – | `false` | Repair `"tenantId": "organizations"` and default account in `~/.azure/azureProfile.json` (creates `.bak`), run `--doctor`, and exit |
+| `--doctor` | – | `false` | Validate `~/.azure/azureProfile.json`, macOS Grafana plist, and test token acquisition |
+| `--fix-az-profile` | – | `false` | Repair `"tenantId": "organizations"` and default account in `~/.azure/azureProfile.json` (creates `.bak`) and macOS Grafana plist, run `--doctor`, and exit |
+| `--no-fix-profile` | – | `false` | Disable automatic self-healing of `~/.azure/azureProfile.json` on bridge startup |
+| `--no-fix-grafana-plist` | – | `false` | Disable automatic macOS `launchctl setenv` and Homebrew `sh.brew.grafana.plist` self-healing |
 
 ---
 
@@ -140,4 +143,4 @@ uv run --with pytest pytest
 
 ## License
 
-[MIT License](LICENSE) — Copyright (c) 2026 Rolf Greven.
+[MIT License](LICENSE) - Copyright (c) 2026 Rolf Greven.
