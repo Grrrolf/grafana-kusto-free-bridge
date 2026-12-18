@@ -136,6 +136,7 @@ def test_missing_or_wrong_secret_and_imds_bypass_rejected():
         with pytest.raises(HTTPError) as exc_info:
             urlopen(req_missing)
         assert exc_info.value.code == 403
+        exc_info.value.close()
 
         # 2. Wrong secret -> 403
         req_wrong = Request(
@@ -145,6 +146,7 @@ def test_missing_or_wrong_secret_and_imds_bypass_rejected():
         with pytest.raises(HTTPError) as exc_info:
             urlopen(req_wrong)
         assert exc_info.value.code == 403
+        exc_info.value.close()
 
         # 3. IMDS Metadata: true header without secret -> 403 (no bypass allowed)
         req_imds = Request(
@@ -154,6 +156,7 @@ def test_missing_or_wrong_secret_and_imds_bypass_rejected():
         with pytest.raises(HTTPError) as exc_info:
             urlopen(req_imds)
         assert exc_info.value.code == 403
+        exc_info.value.close()
 
 
 def test_unknown_path_returns_404():
@@ -166,6 +169,7 @@ def test_unknown_path_returns_404():
         with pytest.raises(HTTPError) as exc_info:
             urlopen(req)
         assert exc_info.value.code == 404
+        exc_info.value.close()
 
 
 def test_disallowed_or_malformed_resource_returns_400():
@@ -184,6 +188,7 @@ def test_disallowed_or_malformed_resource_returns_400():
             with pytest.raises(HTTPError) as exc_info:
                 urlopen(req)
             assert exc_info.value.code == 400
+            exc_info.value.close()
         assert cred.requested_scopes == []
 
 
@@ -198,6 +203,7 @@ def test_token_failure_returns_500_without_leaking_exception_details():
             urlopen(req)
         assert exc_info.value.code == 500
         err_body = json.loads(exc_info.value.read().decode("utf-8"))
+        exc_info.value.close()
         assert err_body["error"] == "token_acquisition_failed"
         assert "sensitive_account@outlook.com" not in err_body["error_description"]
 

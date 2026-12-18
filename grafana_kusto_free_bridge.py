@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#     "azure-identity>=1.15.0",
+#     "azure-identity>=1.27.1",
 # ]
 # ///
 """
@@ -53,7 +53,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 from azure.core.credentials import AccessToken, TokenCredential
 from azure.identity import AzureCliCredential
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18492
